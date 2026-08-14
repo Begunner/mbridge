@@ -15,8 +15,6 @@ from safetensors import safe_open
 from .parallel_states import ParallelStates
 from .safetensor_io import SafeTensorIO
 from .util import (
-    broadcast_from_megatron_pp,
-    broadcast_str_from_megatron_pp,
     get_model,
     unwrap_model,
 )
@@ -570,45 +568,98 @@ class Bridge(ABC):
                 for name in extra_keys:
                     yield name, model.state_dict()[name].to(torch.cuda.current_device())
 
-        weights_names = []
+        local_to_global_maps = [
+            self._weight_name_mapping_mcore_local_to_global(model, consider_ep=False)
+            for model in models
+        ]
+        param_manifest = []
         for vpp_rank, model in enumerate(models):
+            local_to_global_map = local_to_global_maps[vpp_rank]
             existing_keys = set()
             for name, param in model.named_parameters():
                 existing_keys.add(name)
-                weights_names.append((self.mpu.pp_rank, vpp_rank, name))
+                param_manifest.append(
+                    (
+                        self.mpu.pp_rank,
+                        vpp_rank,
+                        local_to_global_map[name],
+                        tuple(param.shape),
+                        str(param.dtype).split(".", maxsplit=1)[1],
+                        getattr(param, "tensor_model_parallel", None),
+                        getattr(param, "partition_dim", None),
+                    )
+                )
+            state_dict = model.state_dict()
             extra_keys = [
                 x
-                for x in model.state_dict().keys()
+                for x in state_dict.keys()
                 if "_extra_state" not in x
                 and "expert_bias" in x
                 and x not in existing_keys
             ]
             for name in extra_keys:
-                weights_names.append((self.mpu.pp_rank, vpp_rank, name))
+                param = state_dict[name]
+                param_manifest.append(
+                    (
+                        self.mpu.pp_rank,
+                        vpp_rank,
+                        local_to_global_map[name],
+                        tuple(param.shape),
+                        str(param.dtype).split(".", maxsplit=1)[1],
+                        getattr(param, "tensor_model_parallel", None),
+                        getattr(param, "partition_dim", None),
+                    )
+                )
 
-        weights_names_all_pp = [None] * self.mpu.pp_size
+        param_manifest_all_pp = [None] * self.mpu.pp_size
         torch.distributed.all_gather_object(
-            object_list=weights_names_all_pp, obj=weights_names, group=self.mpu.pp_group
+            object_list=param_manifest_all_pp,
+            obj=param_manifest,
+            group=self.mpu.pp_group,
         )
-        weights_names_all_pp = sum(weights_names_all_pp, [])
+        param_manifest_all_pp = sum(param_manifest_all_pp, [])
         model_chunk_generator = get_model_chunk_generator()
-        local_to_global_maps = [
-            self._weight_name_mapping_mcore_local_to_global(model, consider_ep=False)
-            for model in models
-        ]
-        for iter_pp_rank, iter_vpp_rank, iter_name in weights_names_all_pp:
-            local_to_global_map = local_to_global_maps[iter_vpp_rank]
+        for (
+            iter_pp_rank,
+            iter_vpp_rank,
+            name,
+            shape,
+            dtype_name,
+            tensor_parallel,
+            partition_dim,
+        ) in param_manifest_all_pp:
             if iter_pp_rank == self.mpu.pp_rank:
                 try:
-                    name, param = next(model_chunk_generator)
-                except StopIteration:
-                    name, param = None, None
-                name = local_to_global_map[iter_name]
+                    local_name, param = next(model_chunk_generator)
+                except StopIteration as exc:
+                    raise RuntimeError(
+                        "local parameters ended before the gathered manifest"
+                    ) from exc
+                expected_name = local_to_global_maps[iter_vpp_rank][local_name]
+                if expected_name != name:
+                    raise RuntimeError(
+                        f"export parameter manifest mismatch: {expected_name=} {name=}"
+                    )
+                broad_pp_param = param
             else:
-                name, param = None, None
+                broad_pp_param = torch.empty(
+                    size=shape,
+                    dtype=getattr(torch, dtype_name),
+                    device=torch.cuda.current_device(),
+                )
+                if tensor_parallel is not None:
+                    broad_pp_param.tensor_model_parallel = tensor_parallel
+                if partition_dim is not None:
+                    broad_pp_param.partition_dim = partition_dim
 
-            name = broadcast_str_from_megatron_pp(name)
-            broad_pp_param = broadcast_from_megatron_pp(param)
+            src_global_rank = torch.distributed.get_global_rank(
+                group=self.mpu.pp_group, group_rank=iter_pp_rank
+            )
+            torch.distributed.broadcast(
+                tensor=broad_pp_param,
+                src=src_global_rank,
+                group=self.mpu.pp_group,
+            )
 
             # EP
             if ".mlp.experts.linear_fc" in name:
