@@ -5,6 +5,7 @@ import json
 import os
 from collections import defaultdict
 from functools import lru_cache
+from typing import Generator
 
 import torch
 from megatron.core import mpu
@@ -757,3 +758,112 @@ def postprocess_packed_seqs(
         output_new[i, attention_mask[i]] = tmp[:s_len]
 
     return output_new
+
+
+def bucketed_pp_broadcast(
+    bucket: list[
+        tuple[
+            str,
+            tuple[int, ...],
+            str,
+            bool | None,
+            int | None,
+            int,
+            torch.Tensor | None,
+        ]
+    ],
+    src_pp_rank: int,
+    pp_group: "torch.distributed.ProcessGroup",
+    pp_rank: int,
+    bucket_size_bytes: int,
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    if not bucket:
+        return
+
+    dtype = getattr(torch, bucket[0][2])
+    element_size = torch.empty((), dtype=dtype).element_size()
+    bucket_numel = sum(item[5] for item in bucket)
+    max_chunk_numel = max(
+        1, min(bucket_numel, bucket_size_bytes // element_size)
+    )
+    src_global_rank = torch.distributed.get_global_rank(
+        group=pp_group, group_rank=src_pp_rank
+    )
+
+    if pp_rank == src_pp_rank:
+        output_tensors = [tensor for _, _, _, _, _, _, tensor in bucket]
+        if any(tensor is None for tensor in output_tensors):
+            raise RuntimeError("source pp bucket is missing local tensors")
+        flat_views = [tensor.reshape(-1) for tensor in output_tensors]
+    else:
+        output_tensors = []
+        flat_views = []
+        for _, shape, _, tensor_parallel, partition_dim, _, _ in bucket:
+            tensor = torch.empty(
+                size=shape,
+                dtype=dtype,
+                device=torch.cuda.current_device(),
+            )
+            if tensor_parallel is not None:
+                tensor.tensor_model_parallel = tensor_parallel
+            if partition_dim is not None:
+                tensor.partition_dim = partition_dim
+            output_tensors.append(tensor)
+            flat_views.append(tensor.view(-1))
+
+    buffer = torch.empty(
+        max_chunk_numel,
+        dtype=dtype,
+        device=torch.cuda.current_device(),
+    )
+    tensor_idx = 0
+    tensor_offset = 0
+    while tensor_idx < len(bucket):
+        chunk_segments = []
+        chunk_numel = 0
+        while tensor_idx < len(bucket) and chunk_numel < max_chunk_numel:
+            available = bucket[tensor_idx][5] - tensor_offset
+            take_numel = min(available, max_chunk_numel - chunk_numel)
+            if pp_rank == src_pp_rank:
+                buffer[chunk_numel : chunk_numel + take_numel].copy_(
+                    flat_views[tensor_idx][tensor_offset : tensor_offset + take_numel]
+                )
+            chunk_segments.append(
+                (tensor_idx, tensor_offset, chunk_numel, take_numel)
+            )
+            chunk_numel += take_numel
+            tensor_offset += take_numel
+            if tensor_offset == bucket[tensor_idx][5]:
+                tensor_idx += 1
+                tensor_offset = 0
+
+        chunk_view = buffer[:chunk_numel]
+        torch.distributed.broadcast(
+            tensor=chunk_view,
+            src=src_global_rank,
+            group=pp_group,
+        )
+
+        if pp_rank != src_pp_rank:
+            for (
+                segment_tensor_idx,
+                segment_tensor_offset,
+                segment_chunk_offset,
+                segment_numel,
+            ) in chunk_segments:
+                flat_views[segment_tensor_idx][
+                    segment_tensor_offset : segment_tensor_offset + segment_numel
+                ].copy_(
+                    chunk_view[
+                        segment_chunk_offset : segment_chunk_offset + segment_numel
+                    ]
+                )
+
+    del buffer
+    del flat_views
+
+    for index in range(len(bucket)):
+        name = bucket[index][0]
+        tensor = output_tensors[index]
+        output_tensors[index] = None
+        yield name, tensor

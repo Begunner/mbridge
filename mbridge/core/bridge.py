@@ -15,6 +15,7 @@ from safetensors import safe_open
 from .parallel_states import ParallelStates
 from .safetensor_io import SafeTensorIO
 from .util import (
+    bucketed_pp_broadcast,
     get_model,
     unwrap_model,
 )
@@ -62,6 +63,11 @@ class Bridge(ABC):
         # Some moe models require multiple weights to be combined into one,
         # such as qwen3vl. It will cache it into this buff until all weights are collected.
         self.export_weights_buff = {}
+        pp_bucket_size_mb = int(os.environ.get("MBRIDGE_PP_BUCKET_MB", "0"))
+        print(f"pp_bucket_size_mb: {pp_bucket_size_mb}")
+        if pp_bucket_size_mb < 0:
+            raise ValueError("MBRIDGE_PP_BUCKET_MB must be non-negative")
+        self.export_weights_pp_bucket_size_bytes = pp_bucket_size_mb * 1024**2
 
     def get_model(
         self,
@@ -587,6 +593,7 @@ class Bridge(ABC):
                         str(param.dtype).split(".", maxsplit=1)[1],
                         getattr(param, "tensor_model_parallel", None),
                         getattr(param, "partition_dim", None),
+                        param.numel(),
                     )
                 )
             state_dict = model.state_dict()
@@ -608,6 +615,7 @@ class Bridge(ABC):
                         str(param.dtype).split(".", maxsplit=1)[1],
                         getattr(param, "tensor_model_parallel", None),
                         getattr(param, "partition_dim", None),
+                        param.numel(),
                     )
                 )
 
@@ -617,49 +625,118 @@ class Bridge(ABC):
             obj=param_manifest,
             group=self.mpu.pp_group,
         )
-        param_manifest_all_pp = sum(param_manifest_all_pp, [])
         model_chunk_generator = get_model_chunk_generator()
-        for (
-            iter_pp_rank,
-            iter_vpp_rank,
-            name,
-            shape,
-            dtype_name,
-            tensor_parallel,
-            partition_dim,
-        ) in param_manifest_all_pp:
-            if iter_pp_rank == self.mpu.pp_rank:
-                try:
-                    local_name, param = next(model_chunk_generator)
-                except StopIteration as exc:
-                    raise RuntimeError(
-                        "local parameters ended before the gathered manifest"
-                    ) from exc
-                expected_name = local_to_global_maps[iter_vpp_rank][local_name]
-                if expected_name != name:
-                    raise RuntimeError(
-                        f"export parameter manifest mismatch: {expected_name=} {name=}"
-                    )
-                broad_pp_param = param
-            else:
-                broad_pp_param = torch.empty(
-                    size=shape,
-                    dtype=getattr(torch, dtype_name),
-                    device=torch.cuda.current_device(),
-                )
-                if tensor_parallel is not None:
-                    broad_pp_param.tensor_model_parallel = tensor_parallel
-                if partition_dim is not None:
-                    broad_pp_param.partition_dim = partition_dim
 
-            src_global_rank = torch.distributed.get_global_rank(
-                group=self.mpu.pp_group, group_rank=iter_pp_rank
-            )
-            torch.distributed.broadcast(
-                tensor=broad_pp_param,
-                src=src_global_rank,
-                group=self.mpu.pp_group,
-            )
+        def get_local_param(iter_vpp_rank: int, expected_name: str):
+            try:
+                local_name, param = next(model_chunk_generator)
+            except StopIteration as exc:
+                raise RuntimeError(
+                    "local parameters ended before the gathered manifest"
+                ) from exc
+            actual_name = local_to_global_maps[iter_vpp_rank][local_name]
+            if actual_name != expected_name:
+                raise RuntimeError(
+                    f"export parameter manifest mismatch: "
+                    f"{actual_name=} {expected_name=}"
+                )
+            return param
+
+        def iter_pp_named_params():
+            for stage_pp_rank, stage_manifest in enumerate(param_manifest_all_pp):
+                pp_bucket = []
+                pp_bucket_bytes = 0
+
+                def flush_pp_bucket():
+                    nonlocal pp_bucket, pp_bucket_bytes
+                    bucket_to_send = pp_bucket
+                    pp_bucket = []
+                    pp_bucket_bytes = 0
+                    yield from bucketed_pp_broadcast(
+                        bucket_to_send,
+                        src_pp_rank=stage_pp_rank,
+                        pp_group=self.mpu.pp_group,
+                        pp_rank=self.mpu.pp_rank,
+                        bucket_size_bytes=self.export_weights_pp_bucket_size_bytes,
+                    )
+
+                for (
+                    manifest_pp_rank,
+                    iter_vpp_rank,
+                    name,
+                    shape,
+                    dtype_name,
+                    tensor_parallel,
+                    partition_dim,
+                    numel,
+                ) in stage_manifest:
+                    if manifest_pp_rank != stage_pp_rank:
+                        raise RuntimeError(
+                            f"unexpected pp rank in manifest: "
+                            f"{manifest_pp_rank=} {stage_pp_rank=}"
+                        )
+                    param = (
+                        get_local_param(iter_vpp_rank, name)
+                        if stage_pp_rank == self.mpu.pp_rank
+                        else None
+                    )
+
+                    if self.export_weights_pp_bucket_size_bytes == 0:
+                        if param is None:
+                            param = torch.empty(
+                                size=shape,
+                                dtype=getattr(torch, dtype_name),
+                                device=torch.cuda.current_device(),
+                            )
+                            if tensor_parallel is not None:
+                                param.tensor_model_parallel = tensor_parallel
+                            if partition_dim is not None:
+                                param.partition_dim = partition_dim
+                        src_global_rank = torch.distributed.get_global_rank(
+                            group=self.mpu.pp_group,
+                            group_rank=stage_pp_rank,
+                        )
+                        torch.distributed.broadcast(
+                            tensor=param,
+                            src=src_global_rank,
+                            group=self.mpu.pp_group,
+                        )
+                        yield name, param
+                        continue
+
+                    element_size = torch.empty(
+                        (), dtype=getattr(torch, dtype_name)
+                    ).element_size()
+                    param_bytes = numel * element_size
+                    should_flush = bool(pp_bucket) and (
+                        dtype_name != pp_bucket[0][2]
+                        or pp_bucket_bytes + param_bytes
+                        > self.export_weights_pp_bucket_size_bytes
+                    )
+                    if should_flush:
+                        yield from flush_pp_bucket()
+
+                    pp_bucket.append(
+                        (
+                            name,
+                            shape,
+                            dtype_name,
+                            tensor_parallel,
+                            partition_dim,
+                            numel,
+                            param,
+                        )
+                    )
+                    pp_bucket_bytes += param_bytes
+                    if (
+                        pp_bucket_bytes
+                        >= self.export_weights_pp_bucket_size_bytes
+                    ):
+                        yield from flush_pp_bucket()
+
+                yield from flush_pp_bucket()
+
+        for name, broad_pp_param in iter_pp_named_params():
 
             # EP
             if ".mlp.experts.linear_fc" in name:
